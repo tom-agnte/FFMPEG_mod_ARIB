@@ -3299,6 +3299,15 @@ where the elementary stream PIDs are fixed.
 Enable m2ts mode if set to @code{1}. Default value is @code{-1} which
 disables m2ts mode.
 
+@item mpegts_tts_mode @var{boolean}
+Enable timestamped TS (TTS) framing as specified in ARIB STD-B24. A
+32-bit, big-endian 27 MHz counter precedes each 188-byte TS packet.
+The default @code{-1} enables TTS for filenames ending in @code{.tts}.
+Set this option to @code{1} to write TTS to any filename or to a pipe.
+TTS requires a constant @option{muxrate} and cannot be combined with
+@option{mpegts_m2ts_mode}. The mux rate refers to the 188-byte TS packets,
+excluding the timestamp prefixes.
+
 @item muxrate @var{integer}
 Set a constant muxrate. Default is VBR.
 

@@ -108,6 +108,7 @@ typedef struct MpegTSWrite {
     int pmt_start_pid;
     int start_pid;
     int m2ts_mode;
+    int tts_mode;
     int m2ts_video_pid;
     int m2ts_audio_pid;
     int m2ts_pgssub_pid;
@@ -1026,7 +1027,12 @@ static int64_t get_pcr(const MpegTSWrite *ts)
 static void write_packet(AVFormatContext *s, const uint8_t *packet)
 {
     MpegTSWrite *ts = s->priv_data;
-    if (ts->m2ts_mode) {
+    if (ts->tts_mode) {
+        // Timestamp the start of the 188-byte packet on the PCR clock.
+        int64_t timestamp = av_rescale(ts->total_size, 8 * PCR_TIME_BASE,
+                                       ts->mux_rate) + ts->first_pcr;
+        avio_wb32(s->pb, (uint32_t)timestamp);
+    } else if (ts->m2ts_mode) {
         int64_t pcr = get_pcr(s->priv_data);
         uint32_t tp_extra_header = pcr % 0x3fffffff;
         tp_extra_header = AV_RB32(&tp_extra_header);
@@ -1167,12 +1173,22 @@ static int mpegts_init(AVFormatContext *s)
     int i, j;
     int ret;
 
+    if (ts->tts_mode == -1)
+        ts->tts_mode = av_match_ext(s->url, "tts");
+
     if (ts->m2ts_mode == -1) {
         if (av_match_ext(s->url, "m2ts")) {
             ts->m2ts_mode = 1;
         } else {
             ts->m2ts_mode = 0;
         }
+    }
+
+    if (ts->tts_mode && (ts->m2ts_mode || ts->mux_rate <= 1)) {
+        av_log(s, AV_LOG_ERROR,
+               "TTS output requires a constant muxrate greater than 1 "
+               "and m2ts mode disabled.\n");
+        return AVERROR(EINVAL);
     }
 
     ts->m2ts_video_pid   = M2TS_VIDEO_PID;
@@ -2505,6 +2521,7 @@ static const AVOption options[] = {
     { "mpegts_start_pid", "Set the first pid.",
       OFFSET(start_pid), AV_OPT_TYPE_INT, { .i64 = 0x0100 }, FIRST_OTHER_PID, LAST_OTHER_PID, ENC },
     { "mpegts_m2ts_mode", "Enable m2ts mode.", OFFSET(m2ts_mode), AV_OPT_TYPE_BOOL, { .i64 = -1 }, -1, 1, ENC },
+    { "mpegts_tts_mode", "Enable ARIB timestamped TS output.", OFFSET(tts_mode), AV_OPT_TYPE_BOOL, { .i64 = -1 }, -1, 1, ENC },
     { "muxrate", NULL, OFFSET(mux_rate), AV_OPT_TYPE_INT, { .i64 = 1 }, 0, INT_MAX, ENC },
     { "pes_payload_size", "Minimum PES packet payload in bytes",
       OFFSET(pes_payload_size), AV_OPT_TYPE_INT, { .i64 = DEFAULT_PES_PAYLOAD_SIZE }, 0, INT_MAX, ENC },
@@ -2551,7 +2568,7 @@ const FFOutputFormat ff_mpegts_muxer = {
     .p.name         = "mpegts",
     .p.long_name    = NULL_IF_CONFIG_SMALL("MPEG-TS (MPEG-2 Transport Stream)"),
     .p.mime_type    = "video/MP2T",
-    .p.extensions   = "ts,m2t,m2ts,mts",
+    .p.extensions   = "ts,m2t,m2ts,mts,tts",
     .priv_data_size = sizeof(MpegTSWrite),
     .p.audio_codec  = AV_CODEC_ID_MP2,
     .p.video_codec  = AV_CODEC_ID_MPEG2VIDEO,
