@@ -109,6 +109,9 @@ typedef struct MpegTSWrite {
     int start_pid;
     int m2ts_mode;
     int tts_mode;
+    int actvila_mode;
+    int64_t actvila_last_pcr_packet;
+    int64_t actvila_sd_field_pcr;
     int m2ts_video_pid;
     int m2ts_audio_pid;
     int m2ts_pgssub_pid;
@@ -140,6 +143,17 @@ typedef struct MpegTSWrite {
     int64_t pcr_stream_pcr_period; ///< PCR period for the dedicated stream
     int64_t pcr_stream_last_pcr;   ///< last PCR sent on the dedicated PID
 } MpegTSWrite;
+
+enum {
+    ACTVILA_SD = 1,
+    ACTVILA_HD,
+};
+
+/* Measured on both reference encoder outputs, in 188-byte TS packets. */
+#define ACTVILA_MUX_RATE 4705920
+#define ACTVILA_PAT_PACKETS 248
+#define ACTVILA_PMT_PACKETS 216
+#define ACTVILA_PCR_MAX_PACKETS 248
 
 /* a PES packet header is generated every DEFAULT_PES_HEADER_FREQ packets */
 #define DEFAULT_PES_HEADER_FREQ  16
@@ -296,7 +310,8 @@ static void mpegts_write_pat(AVFormatContext *s)
         put16(&q, service->sid);
         put16(&q, 0xe000 | service->pmt.pid);
     }
-    mpegts_write_section1(&ts->pat, PAT_TID, ts->transport_stream_id, ts->tables_version, 0, 0,
+    mpegts_write_section1(&ts->pat, PAT_TID, ts->transport_stream_id,
+                          ts->actvila_mode ? 1 : ts->tables_version, 0, 0,
                           data, q - data);
 }
 
@@ -696,6 +711,21 @@ static int mpegts_write_pmt(AVFormatContext *s, MpegTSService *service)
                     av_log(s, AV_LOG_ERROR, "Unsupported Opus channel mapping");
                     *q++ = 0xff;
                 }
+            }
+
+            if (ts->actvila_mode) {
+                static const uint8_t aac_descriptor[] = { 0x7c, 0x02, 0x52, 0x00 };
+                const char *iso639 = ts->actvila_mode == ACTVILA_SD ? "jpn" : "eng";
+
+                if (lang && strspn(lang->value, "abcdefghijklmnopqrstuvwxyz") == 3 &&
+                    (lang->value[3] == '\0' || lang->value[3] == ','))
+                    iso639 = lang->value;
+                *q++ = ISO_639_LANGUAGE_DESCRIPTOR;
+                *q++ = 4;
+                putbuf(&q, (const uint8_t *)iso639, 3);
+                *q++ = 0;
+                putbuf(&q, aac_descriptor, sizeof(aac_descriptor));
+                break;
             }
 
             if (language != default_language ||
@@ -1184,6 +1214,38 @@ static int mpegts_init(AVFormatContext *s)
         }
     }
 
+    if (ts->actvila_mode) {
+        enum AVCodecID video_codec = ts->actvila_mode == ACTVILA_SD ?
+                                     AV_CODEC_ID_MPEG2VIDEO : AV_CODEC_ID_H264;
+        const AVCodecParameters *audio = s->nb_streams == 2 ? s->streams[1]->codecpar : NULL;
+
+        if (s->nb_programs || !audio || s->streams[0]->codecpar->codec_id != video_codec ||
+            audio->codec_id != AV_CODEC_ID_AAC || audio->sample_rate != 48000 ||
+            audio->ch_layout.nb_channels != 2 ||
+            (audio->profile != AV_PROFILE_UNKNOWN && audio->profile != AV_PROFILE_AAC_LOW &&
+             audio->profile != AV_PROFILE_MPEG2_AAC_LOW)) {
+            av_log(s, AV_LOG_ERROR,
+                   "Actvila mode requires video (MPEG-2 for SD or H.264 for HD) "
+                   "followed by 48 kHz stereo AAC-LC in one automatic program.\n");
+            return AVERROR(EINVAL);
+        }
+        if (ts->m2ts_mode || (ts->mux_rate > 1 && ts->mux_rate != ACTVILA_MUX_RATE) ||
+            ts->flags & MPEGTS_FLAG_AAC_LATM || ts->pcr_pid != -1) {
+            av_log(s, AV_LOG_ERROR,
+                   "Actvila mode requires 4705920 bit/s TS, ADTS AAC, "
+                   "and PCR on the video PID.\n");
+            return AVERROR(EINVAL);
+        }
+        ts->tts_mode = 1;
+        ts->mux_rate = ACTVILA_MUX_RATE;
+        ts->transport_stream_id = 1;
+        ts->service_id = 1;
+        ts->pmt_start_pid = 0x1e0;
+        ts->tables_version = 0;
+        ts->actvila_last_pcr_packet = -ACTVILA_PCR_MAX_PACKETS;
+        ts->actvila_sd_field_pcr = AV_NOPTS_VALUE;
+    }
+
     if (ts->tts_mode && (ts->m2ts_mode || ts->mux_rate <= 1)) {
         av_log(s, AV_LOG_ERROR,
                "TTS output requires a constant muxrate greater than 1 "
@@ -1272,7 +1334,9 @@ static int mpegts_init(AVFormatContext *s)
 
         /* MPEG pid values < 16 are reserved. Applications which set st->id in
          * this range are assigned a calculated pid. */
-        if (st->id < 16) {
+        if (ts->actvila_mode) {
+            ts_st->pid = i == 0 ? 0x810 : 0x814;
+        } else if (st->id < 16) {
             if (ts->m2ts_mode) {
                 switch (st->codecpar->codec_type) {
                 case AVMEDIA_TYPE_VIDEO:
@@ -1335,6 +1399,7 @@ static int mpegts_init(AVFormatContext *s)
         ts_st->discontinuity   = ts->flags & MPEGTS_FLAG_DISCONT;
         if (st->codecpar->codec_id == AV_CODEC_ID_AAC &&
             st->codecpar->extradata_size > 0) {
+            AVDictionary *options = NULL;
             AVStream *ast;
             ts_st->amux = avformat_alloc_context();
             if (!ts_st->amux) {
@@ -1353,7 +1418,13 @@ static int mpegts_init(AVFormatContext *s)
             if (ret != 0)
                 return ret;
             ast->time_base = st->time_base;
-            ret = avformat_write_header(ts_st->amux, NULL);
+            if (ts->actvila_mode) {
+                ret = av_dict_set(&options, "write_mpeg2", "1", 0);
+                if (ret < 0)
+                    return ret;
+            }
+            ret = avformat_write_header(ts_st->amux, &options);
+            av_dict_free(&options);
             if (ret < 0)
                 return ret;
         }
@@ -1644,13 +1715,59 @@ static void mpegts_write_pes(AVFormatContext *s, AVStream *st,
         else if (dts != AV_NOPTS_VALUE)
             pcr = (dts - delay) * SYSTEM_CLOCK_FREQUENCY_DIVISOR;
 
-        retransmit_si_info(s, force_pat, force_sdt, force_nit, pcr);
+        if (ts->actvila_mode) {
+            int64_t packet = ts->total_size / TS_PACKET_SIZE;
+            int waiting = dts != AV_NOPTS_VALUE &&
+                          dts - pcr / SYSTEM_CLOCK_FREQUENCY_DIVISOR > delay;
+            int video_pes_start = !waiting && st->index == 0 && is_start;
+            int field_pcr_due = !video_pes_start &&
+                                ts->actvila_sd_field_pcr != AV_NOPTS_VALUE &&
+                                pcr >= ts->actvila_sd_field_pcr;
+            int deadline = packet - ts->actvila_last_pcr_packet >= ACTVILA_PCR_MAX_PACKETS;
+
+            if (packet % ACTVILA_PAT_PACKETS == 0) {
+                mpegts_write_pat(s);
+                continue;
+            }
+            if (packet % ACTVILA_PMT_PACKETS == 1) {
+                mpegts_write_pmt(s, ts->services[0]);
+                continue;
+            }
+
+            /* The references start with a PCR-only packet and then stamp every
+             * video PES start. Bound the gap even during long PES or idle runs. */
+            write_pcr = packet > 2 && !waiting && st->index == 0 &&
+                        (video_pes_start || deadline || field_pcr_due);
+            if (write_pcr || deadline || field_pcr_due) {
+                ts->actvila_last_pcr_packet = packet;
+                if (video_pes_start && write_pcr && ts->actvila_mode == ACTVILA_SD) {
+                    // Frame-coded MPEG-2 carries both 59.94 Hz fields in one PES.
+                    ts->actvila_sd_field_pcr = pcr + 450450;
+                } else if (field_pcr_due) {
+                    ts->actvila_sd_field_pcr = AV_NOPTS_VALUE;
+                }
+                if (!write_pcr) {
+                    if (packet == 2) {
+                        MpegTSWriteStream *video = s->streams[0]->priv_data;
+                        video->discontinuity = 1;
+                    }
+                    mpegts_insert_pcr_only(s, s->streams[0]);
+                    continue;
+                }
+            }
+            if (waiting) {
+                mpegts_insert_null_packet(s);
+                continue;
+            }
+        } else {
+            retransmit_si_info(s, force_pat, force_sdt, force_nit, pcr);
+            write_pcr = 0;
+        }
         force_pat = 0;
         force_sdt = 0;
         force_nit = 0;
 
-        write_pcr = 0;
-        if (ts->mux_rate > 1) {
+        if (!ts->actvila_mode && ts->mux_rate > 1) {
             /* Send PCR packets for all PCR streams if needed */
             pcr = get_pcr(ts);
             if (ts->pcr_pid >= FIRST_OTHER_PID) {
@@ -1702,13 +1819,13 @@ static void mpegts_write_pes(AVFormatContext *s, AVStream *st,
                 /* recalculate write_pcr and possibly retransmit si_info */
                 continue;
             }
-        } else if (ts->pcr_pid >= FIRST_OTHER_PID && pcr != AV_NOPTS_VALUE) {
+        } else if (!ts->actvila_mode && ts->pcr_pid >= FIRST_OTHER_PID && pcr != AV_NOPTS_VALUE) {
             /* VBR mode with dedicated PCR PID */
             if (pcr - ts->pcr_stream_last_pcr >= ts->pcr_stream_pcr_period && is_start) {
                 ts->pcr_stream_last_pcr = FFMAX(pcr - ts->pcr_stream_pcr_period, ts->pcr_stream_last_pcr + ts->pcr_stream_pcr_period);
                 mpegts_insert_pcr_only_pid(s, ts->pcr_pid, 0, 0);
             }
-        } else if (ts_st->pcr_period && pcr != AV_NOPTS_VALUE) {
+        } else if (!ts->actvila_mode && ts_st->pcr_period && pcr != AV_NOPTS_VALUE) {
             if (pcr - ts_st->last_pcr >= ts_st->pcr_period && is_start) {
                 ts_st->last_pcr = FFMAX(pcr - ts_st->pcr_period, ts_st->last_pcr + ts_st->pcr_period);
                 write_pcr = 1;
@@ -2522,6 +2639,10 @@ static const AVOption options[] = {
       OFFSET(start_pid), AV_OPT_TYPE_INT, { .i64 = 0x0100 }, FIRST_OTHER_PID, LAST_OTHER_PID, ENC },
     { "mpegts_m2ts_mode", "Enable m2ts mode.", OFFSET(m2ts_mode), AV_OPT_TYPE_BOOL, { .i64 = -1 }, -1, 1, ENC },
     { "mpegts_tts_mode", "Enable ARIB timestamped TS output.", OFFSET(tts_mode), AV_OPT_TYPE_BOOL, { .i64 = -1 }, -1, 1, ENC },
+    { "mpegts_actvila", "Use the Actvila reference encoder's TTS multiplexing layout.",
+      OFFSET(actvila_mode), AV_OPT_TYPE_INT, { .i64 = 0 }, 0, ACTVILA_HD, ENC, .unit = "actvila" },
+    { "sd", "Actvila Video (MPEG-2 SD)", 0, AV_OPT_TYPE_CONST, { .i64 = ACTVILA_SD }, 0, 0, ENC, .unit = "actvila" },
+    { "hd", "Actvila Video Full (H.264 HD)", 0, AV_OPT_TYPE_CONST, { .i64 = ACTVILA_HD }, 0, 0, ENC, .unit = "actvila" },
     { "muxrate", NULL, OFFSET(mux_rate), AV_OPT_TYPE_INT, { .i64 = 1 }, 0, INT_MAX, ENC },
     { "pes_payload_size", "Minimum PES packet payload in bytes",
       OFFSET(pes_payload_size), AV_OPT_TYPE_INT, { .i64 = DEFAULT_PES_PAYLOAD_SIZE }, 0, INT_MAX, ENC },

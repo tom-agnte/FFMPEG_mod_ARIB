@@ -3308,6 +3308,14 @@ TTS requires a constant @option{muxrate} and cannot be combined with
 @option{mpegts_m2ts_mode}. The mux rate refers to the 188-byte TS packets,
 excluding the timestamp prefixes.
 
+@item mpegts_actvila @var{mode}
+Use the multiplexing layout measured from the Actvila reference samples.
+Set @code{sd} for MPEG-2 video or @code{hd} for H.264. Map video first,
+followed by 48 kHz stereo AAC-LC. This option enables TTS and sets the
+underlying TS mux rate to 4705920 bit/s. It assigns the program number, PIDs,
+table versions and transmission intervals, and writes PCR on the video PID.
+The default @code{0} leaves normal TS/TTS multiplexing enabled.
+
 @item muxrate @var{integer}
 Set a constant muxrate. Default is VBR.
 
