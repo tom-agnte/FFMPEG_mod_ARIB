@@ -17,7 +17,7 @@ DRMの検証も必要です。
 変換し、48 kHzステレオのAAC音声をコピーします。ビットレートとGOP長は実験用の設定値です。
 
 ```sh
-ffmpeg -i big_buck_bunny_1080p_h264_SD_Actvilla_1500kbps_old.ts -map 0:v:0 -map 0:a:0 \
+ffmpeg -i Sample_data/big_buck_bunny_1080p_h264_SD_Actvilla_1500kbps_old.ts -map 0:v:0 -map 0:a:0 \
   -c:v mpeg2video -profile:v main -pix_fmt yuv420p -flags +ilme+ildct \
   -b:v 3M -maxrate 4M -bufsize 1835008 -g 15 -bf 2 -c:a copy \
   -mpegts_pmt_start_pid 0x1e0 -streamid 0:0x810 -streamid 1:0x814 \
@@ -30,7 +30,7 @@ ffmpeg -i big_buck_bunny_1080p_h264_SD_Actvilla_1500kbps_old.ts -map 0:v:0 -map 
 映像・音声をコピーし、サンプルと同じPMT・映像・音声PIDを指定します。
 
 ```sh
-ffmpeg -i big_buck_bunny_1080p_h264_HD_Actvila_3000kbps.ts -map 0:v:0 -map 0:a:0 \
+ffmpeg -i Sample_data/big_buck_bunny_1080p_h264_HD_Actvila_3000kbps.ts -map 0:v:0 -map 0:a:0 \
   -c copy -mpegts_pmt_start_pid 0x1e0 -streamid 0:0x810 -streamid 1:0x814 \
   -muxrate 4705920 -f mpegts actvila-video-full-hd.tts
 ```
