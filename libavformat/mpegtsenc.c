@@ -110,6 +110,7 @@ typedef struct MpegTSWrite {
     int m2ts_mode;
     int tts_mode;
     int actvila_mode;
+    int actvila_video_started;
     int64_t actvila_last_pcr_packet;
     int64_t actvila_sd_field_pcr;
     int m2ts_video_pid;
@@ -1703,6 +1704,8 @@ static void mpegts_write_pes(AVFormatContext *s, AVStream *st,
     is_start = 1;
     while (payload_size > 0) {
         int64_t pcr = AV_NOPTS_VALUE;
+        int first_actvila_video = ts->actvila_mode && st->index == 0 &&
+                                 is_start && !ts->actvila_video_started;
         if (ts->mux_rate > 1)
             pcr = get_pcr(ts);
         else if (dts != AV_NOPTS_VALUE)
@@ -1710,7 +1713,10 @@ static void mpegts_write_pes(AVFormatContext *s, AVStream *st,
 
         if (ts->actvila_mode) {
             int64_t packet = ts->total_size / TS_PACKET_SIZE;
-            int waiting = dts != AV_NOPTS_VALUE &&
+            /* Start the first video PES just after the initial PCR, even
+             * if the audio DTS set an earlier clock origin. */
+            int waiting = !(first_actvila_video && packet == 3) &&
+                          dts != AV_NOPTS_VALUE &&
                           dts - pcr / SYSTEM_CLOCK_FREQUENCY_DIVISOR > delay;
             int video_pes_start = !waiting && st->index == 0 && is_start;
             int field_pcr_due = !video_pes_start &&
@@ -1842,7 +1848,15 @@ static void mpegts_write_pes(AVFormatContext *s, AVStream *st,
             q = get_ts_payload_start(buf);
             ts_st->discontinuity = 0;
         }
-        if (!(ts->flags & MPEGTS_FLAG_OMIT_RAI) &&
+        if (ts->actvila_mode) {
+            if (first_actvila_video) {
+                ts->actvila_video_started = 1;
+                if (key && pts != AV_NOPTS_VALUE) {
+                    set_af_flag(buf, 0x40);
+                    q = get_ts_payload_start(buf);
+                }
+            }
+        } else if (!(ts->flags & MPEGTS_FLAG_OMIT_RAI) &&
             key && is_start && pts != AV_NOPTS_VALUE &&
             !is_dvb_teletext /* adaptation+payload forbidden for teletext (ETSI EN 300 472 V1.3.1 4.1) */) {
             // set Random Access for key frames
@@ -2125,6 +2139,23 @@ static uint8_t *h26x_prefix_aud(const uint8_t *aud, const int aud_size,
 #define H264_NAL_TYPE(state) (state & 0x1f)
 #define HEVC_NAL_TYPE(state) ((state & 0x7e) >> 1)
 #define VVC_NAL_TYPE(state)  ((state >> 11) & 0x1f)
+
+static int actvila_h264_starts_with_idr(const uint8_t *buf, int size)
+{
+    const uint8_t *end = buf + size;
+    uint32_t state = -1;
+
+    while (buf < end) {
+        buf = avpriv_find_start_code(buf, end, &state);
+        if ((state & 0xffffff00) != 0x00000100)
+            break;
+        if (H264_NAL_TYPE(state) >= H264_NAL_SLICE &&
+            H264_NAL_TYPE(state) <= H264_NAL_IDR_SLICE)
+            return H264_NAL_TYPE(state) == H264_NAL_IDR_SLICE;
+    }
+    return 0;
+}
+
 static int mpegts_write_packet_internal(AVFormatContext *s, AVPacket *pkt)
 {
     AVStream *st = s->streams[pkt->stream_index];
@@ -2503,10 +2534,15 @@ static int mpegts_write_packet_internal(AVFormatContext *s, AVPacket *pkt)
     }
 
     if (st->codecpar->codec_type != AVMEDIA_TYPE_AUDIO || size > ts->pes_payload_size) {
+        int key = pkt->flags & AV_PKT_FLAG_KEY;
+
         av_assert0(!ts_st->payload_size);
+        /* With +noparse, the demuxer does not mark H.264 key packets. */
+        if (ts->actvila_mode == ACTVILA_HD && st->index == 0 &&
+            !ts->actvila_video_started)
+            key = actvila_h264_starts_with_idr(buf, size);
         // for video and subtitle, write a single pes packet
-        mpegts_write_pes(s, st, buf, size, pts, dts,
-                         pkt->flags & AV_PKT_FLAG_KEY, stream_id);
+        mpegts_write_pes(s, st, buf, size, pts, dts, key, stream_id);
         ts_st->opus_queued_samples = 0;
         av_free(data);
         return 0;

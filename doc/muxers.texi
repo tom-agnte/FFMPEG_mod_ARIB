@@ -3316,6 +3316,7 @@ underlying TS mux rate to 4705920 bit/s. It assigns the program number, PIDs,
 table versions and transmission intervals, and writes PCR on the video PID.
 Video and audio PES headers signal data alignment. Audio packets must contain
 complete CRC-protected MPEG-2 ADTS frames with CBR buffer fullness.
+Only the first video PES can signal random access in this mode.
 The default @code{0} leaves normal TS/TTS multiplexing enabled.
 
 @item muxrate @var{integer}
