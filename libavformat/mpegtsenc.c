@@ -43,6 +43,7 @@
 #include "lcevc.h"
 #include "mpegts.h"
 #include "mux.h"
+#include "packet_internal.h"
 
 #define PCR_TIME_BASE 27000000
 
@@ -113,6 +114,18 @@ typedef struct MpegTSWrite {
     int actvila_video_started;
     int64_t actvila_last_pcr_packet;
     int64_t actvila_sd_field_pcr;
+    PacketList actvila_audio;
+    int64_t actvila_last_audio_pts;
+    int64_t actvila_last_video_pts;
+    int64_t actvila_audio_tb_pcr;
+    int64_t actvila_audio_tb;
+    int actvila_audio_bytes;
+    struct {
+        int64_t pts;
+        int bytes;
+    } actvila_audio_buffer[6];
+    unsigned actvila_audio_read;
+    unsigned actvila_audio_count;
     int m2ts_video_pid;
     int m2ts_audio_pid;
     int m2ts_pgssub_pid;
@@ -155,6 +168,14 @@ enum {
 #define ACTVILA_PAT_PACKETS 248
 #define ACTVILA_PMT_PACKETS 216
 #define ACTVILA_PCR_MAX_PACKETS 248
+/* 48 kHz AAC-LC, 1024 samples per access unit, in 90 kHz ticks. */
+#define ACTVILA_AAC_DURATION 1920
+#define ACTVILA_AUDIO_LEAD 7200
+#define ACTVILA_AUDIO_BUFFER 3584
+/* Transport buffer accounting, in bit-ticks of the 27 MHz clock. */
+#define ACTVILA_AUDIO_TB_RATE 2000000
+#define ACTVILA_AUDIO_TB_CAPACITY (512 * 8LL * PCR_TIME_BASE)
+#define ACTVILA_AUDIO_TB_PACKET (TS_PACKET_SIZE * 8LL * PCR_TIME_BASE)
 
 /* a PES packet header is generated every DEFAULT_PES_HEADER_FREQ packets */
 #define DEFAULT_PES_HEADER_FREQ  16
@@ -1245,6 +1266,8 @@ static int mpegts_init(AVFormatContext *s)
         ts->tables_version = 0;
         ts->actvila_last_pcr_packet = -ACTVILA_PCR_MAX_PACKETS;
         ts->actvila_sd_field_pcr = AV_NOPTS_VALUE;
+        ts->actvila_last_audio_pts = AV_NOPTS_VALUE;
+        ts->actvila_last_video_pts = AV_NOPTS_VALUE;
     }
 
     if (ts->tts_mode && (ts->m2ts_mode || ts->mux_rate <= 1)) {
@@ -1672,7 +1695,92 @@ static int get_pes_stream_id(AVFormatContext *s, AVStream *st, int stream_id, in
  * number of TS packets. The final TS packet is padded using an oversized
  * adaptation header to exactly fill the last TS packet.
  * NOTE: 'payload' contains a complete PES payload. */
-static void mpegts_write_pes(AVFormatContext *s, AVStream *st,
+static int actvila_write_tables(AVFormatContext *s, int64_t packet)
+{
+    MpegTSWrite *ts = s->priv_data;
+
+    if (packet % ACTVILA_PAT_PACKETS == 0)
+        mpegts_write_pat(s);
+    else if (packet % ACTVILA_PMT_PACKETS == 1)
+        mpegts_write_pmt(s, ts->services[0]);
+    else
+        return 0;
+    return 1;
+}
+
+static void actvila_write_padding(AVFormatContext *s, int force_pcr)
+{
+    MpegTSWrite *ts = s->priv_data;
+    int64_t packet = ts->total_size / TS_PACKET_SIZE;
+    int field_due = ts->actvila_sd_field_pcr != AV_NOPTS_VALUE &&
+                    get_pcr(ts) >= ts->actvila_sd_field_pcr;
+
+    if (actvila_write_tables(s, packet))
+        return;
+    if (force_pcr || field_due ||
+        packet - ts->actvila_last_pcr_packet >= ACTVILA_PCR_MAX_PACKETS) {
+        mpegts_insert_pcr_only(s, s->streams[0]);
+        ts->actvila_last_pcr_packet = packet;
+        if (field_due)
+            ts->actvila_sd_field_pcr = AV_NOPTS_VALUE;
+    } else {
+        mpegts_insert_null_packet(s);
+    }
+}
+
+static int mpegts_write_pes(AVFormatContext *s, AVStream *st,
+                            const uint8_t *payload, int payload_size,
+                            int64_t pts, int64_t dts, int key, int stream_id);
+
+/* Reserve the entire frame, including its PES header, before emitting any
+ * of it. Release that reservation at the audio decode time (PTS). */
+static int actvila_send_audio(AVFormatContext *s)
+{
+    MpegTSWrite *ts = s->priv_data;
+    const PacketListEntry *head = ts->actvila_audio.head;
+    const unsigned slots = FF_ARRAY_ELEMS(ts->actvila_audio_buffer);
+    int64_t clock;
+    int bytes, ret;
+    unsigned slot;
+    AVPacket frame;
+
+    if (!head)
+        return 0;
+    clock = get_pcr(ts) / SYSTEM_CLOCK_FREQUENCY_DIVISOR;
+    if (head->pkt.pts - clock > ACTVILA_AUDIO_LEAD)
+        return 0;
+    while (ts->actvila_audio_count &&
+           ts->actvila_audio_buffer[ts->actvila_audio_read].pts <= clock) {
+        ts->actvila_audio_bytes -= ts->actvila_audio_buffer[ts->actvila_audio_read].bytes;
+        ts->actvila_audio_read = (ts->actvila_audio_read + 1) % slots;
+        ts->actvila_audio_count--;
+    }
+    bytes = head->pkt.size + 14;
+    if (ts->actvila_audio_bytes + bytes > ACTVILA_AUDIO_BUFFER ||
+        ts->actvila_audio_count == slots) {
+        if (head->pkt.pts <= clock) {
+            av_log(s, AV_LOG_ERROR, "Cannot deliver Actvila AAC before its PTS within the audio buffer limit.\n");
+            return AVERROR_INVALIDDATA;
+        }
+        return 0;
+    }
+    ret = ff_packet_list_get(&ts->actvila_audio, &frame);
+    if (ret < 0)
+        return ret;
+    ret = mpegts_write_pes(s, s->streams[1], frame.data, frame.size,
+                           frame.pts, frame.pts, 0, -1);
+    if (ret >= 0) {
+        slot = (ts->actvila_audio_read + ts->actvila_audio_count) % slots;
+        ts->actvila_audio_buffer[slot].bytes = bytes;
+        ts->actvila_audio_buffer[slot].pts = frame.pts;
+        ts->actvila_audio_count++;
+        ts->actvila_audio_bytes += bytes;
+    }
+    av_packet_unref(&frame);
+    return ret < 0 ? ret : 1;
+}
+
+static int mpegts_write_pes(AVFormatContext *s, AVStream *st,
                              const uint8_t *payload, int payload_size,
                              int64_t pts, int64_t dts, int key, int stream_id)
 {
@@ -1713,9 +1821,15 @@ static void mpegts_write_pes(AVFormatContext *s, AVStream *st,
 
         if (ts->actvila_mode) {
             int64_t packet = ts->total_size / TS_PACKET_SIZE;
+            int64_t audio_tb = st->index == 1 ? ACTVILA_AUDIO_TB_PACKET +
+                               FFMAX(0, ts->actvila_audio_tb -
+                                     FFMIN(pcr - ts->actvila_audio_tb_pcr, PCR_TIME_BASE) *
+                                     ACTVILA_AUDIO_TB_RATE) : 0;
             /* Start the first video PES just after the initial PCR, even
              * if the audio DTS set an earlier clock origin. */
-            int waiting = !(first_actvila_video && packet == 3) &&
+            int waiting = st->index == 1 ?
+                          audio_tb > ACTVILA_AUDIO_TB_CAPACITY :
+                          !(first_actvila_video && packet == 3) &&
                           dts != AV_NOPTS_VALUE &&
                           dts - pcr / SYSTEM_CLOCK_FREQUENCY_DIVISOR > delay;
             int video_pes_start = !waiting && st->index == 0 && is_start;
@@ -1724,14 +1838,15 @@ static void mpegts_write_pes(AVFormatContext *s, AVStream *st,
                                 pcr >= ts->actvila_sd_field_pcr;
             int deadline = packet - ts->actvila_last_pcr_packet >= ACTVILA_PCR_MAX_PACKETS;
 
-            if (packet % ACTVILA_PAT_PACKETS == 0) {
-                mpegts_write_pat(s);
-                continue;
+            if (st->index == 0 && ts->actvila_video_started) {
+                int ret = actvila_send_audio(s);
+                if (ret < 0)
+                    return ret;
+                if (ret)
+                    continue;
             }
-            if (packet % ACTVILA_PMT_PACKETS == 1) {
-                mpegts_write_pmt(s, ts->services[0]);
+            if (actvila_write_tables(s, packet))
                 continue;
-            }
 
             /* The references start with a PCR-only packet and then stamp every
              * video PES start. Bound the gap even during long PES or idle runs. */
@@ -1757,6 +1872,15 @@ static void mpegts_write_pes(AVFormatContext *s, AVStream *st,
             if (waiting) {
                 mpegts_insert_null_packet(s);
                 continue;
+            }
+            if (st->index == 1) {
+                int64_t remaining = pts * SYSTEM_CLOCK_FREQUENCY_DIVISOR - pcr;
+                if (remaining < (audio_tb + ACTVILA_AUDIO_TB_RATE - 1) / ACTVILA_AUDIO_TB_RATE) {
+                    av_log(s, AV_LOG_ERROR, "Actvila AAC cannot be delivered before its PTS.\n");
+                    return AVERROR_INVALIDDATA;
+                }
+                ts->actvila_audio_tb = audio_tb;
+                ts->actvila_audio_tb_pcr = pcr;
             }
         } else {
             retransmit_si_info(s, force_pat, force_sdt, force_nit, pcr);
@@ -2040,6 +2164,7 @@ static void mpegts_write_pes(AVFormatContext *s, AVStream *st,
         write_packet(s, buf);
     }
     ts_st->prev_payload_key = key;
+    return 0;
 }
 
 static int check_h26x_startcode(AVFormatContext *s, const AVStream *st, const AVPacket *pkt, const char *codec)
@@ -2156,6 +2281,56 @@ static int actvila_h264_starts_with_idr(const uint8_t *buf, int size)
     return 0;
 }
 
+static int actvila_queue_audio(AVFormatContext *s, const AVPacket *pkt, int64_t pts)
+{
+    MpegTSWrite *ts = s->priv_data;
+    const uint8_t *adts = pkt->data;
+    int remaining = pkt->size;
+
+    while (remaining >= 9) {
+        int frame_size = ((adts[3] & 3) << 11) | (adts[4] << 3) | (adts[5] >> 5);
+        int fullness = ((adts[5] & 0x1f) << 6) | (adts[6] >> 2);
+        int channels = ((adts[2] & 1) << 2) | (adts[3] >> 6);
+
+        /* MPEG-2 ADTS with CRC, AAC-LC at 48 kHz, one stereo raw block. */
+        if (AV_RB16(adts) != 0xfff8 || adts[2] >> 2 != 0x13 ||
+            channels != 2 || fullness == 0x7ff || (adts[6] & 3) ||
+            frame_size <= 9 || frame_size > remaining ||
+            frame_size + 14 > ACTVILA_AUDIO_BUFFER)
+            break;
+        remaining -= frame_size;
+        adts += frame_size;
+    }
+    if (remaining || !pkt->size) {
+        av_log(s, AV_LOG_ERROR, "Actvila mode requires CRC-protected MPEG-2 "
+               "AAC-LC ADTS with CBR buffer fullness. Encode with "
+               "-c:a libfdk_aac -arib_adts 1 or copy compliant ADTS.\n");
+        return AVERROR_INVALIDDATA;
+    }
+    if (pts == AV_NOPTS_VALUE ||
+        (ts->actvila_last_audio_pts != AV_NOPTS_VALUE && pts <= ts->actvila_last_audio_pts)) {
+        av_log(s, AV_LOG_ERROR, "Actvila AAC requires increasing presentation timestamps.\n");
+        return AVERROR_INVALIDDATA;
+    }
+
+    for (adts = pkt->data; adts < pkt->data + pkt->size; ) {
+        int frame_size = ((adts[3] & 3) << 11) | (adts[4] << 3) | (adts[5] >> 5);
+        AVPacket frame = {
+            .buf = pkt->buf,
+            .data = (uint8_t *)adts,
+            .size = frame_size,
+            .pts = pts,
+        };
+        int ret = ff_packet_list_put(&ts->actvila_audio, &frame, av_packet_ref, 0);
+        if (ret < 0)
+            return ret;
+        ts->actvila_last_audio_pts = pts;
+        pts += ACTVILA_AAC_DURATION;
+        adts += frame_size;
+    }
+    return 0;
+}
+
 static int mpegts_write_packet_internal(AVFormatContext *s, AVPacket *pkt)
 {
     AVStream *st = s->streams[pkt->stream_index];
@@ -2264,28 +2439,21 @@ static int mpegts_write_packet_internal(AVFormatContext *s, AVPacket *pkt)
             size    = new_pkt_size;
         }
     } else if (st->codecpar->codec_id == AV_CODEC_ID_AAC && ts->actvila_mode) {
-        const uint8_t *adts = pkt->data;
-        int remaining = pkt->size;
-
-        while (remaining >= 9) {
-            int frame_size = ((adts[3] & 3) << 11) | (adts[4] << 3) | (adts[5] >> 5);
-            int fullness = ((adts[5] & 0x1f) << 6) | (adts[6] >> 2);
-            int channels = ((adts[2] & 1) << 2) | (adts[3] >> 6);
-
-            /* MPEG-2 ADTS with CRC, AAC-LC at 48 kHz, one stereo raw block. */
-            if (AV_RB16(adts) != 0xfff8 || adts[2] >> 2 != 0x13 ||
-                channels != 2 || fullness == 0x7ff || (adts[6] & 3) ||
-                frame_size <= 9 || frame_size > remaining)
-                break;
-            remaining -= frame_size;
-            adts += frame_size;
+        int ret = actvila_queue_audio(s, pkt, pts);
+        if (ret < 0)
+            return ret;
+        /* Keep the queue bounded even across a gap in the video stream,
+         * while leaving the normal video prebuffer ahead of the clock. */
+        while (ts->actvila_video_started &&
+               ts->actvila_last_audio_pts - get_pcr(ts) / SYSTEM_CLOCK_FREQUENCY_DIVISOR >
+               FFMAX(delay, 2 * ACTVILA_AUDIO_LEAD)) {
+            ret = actvila_send_audio(s);
+            if (ret < 0)
+                return ret;
+            if (!ret)
+                actvila_write_padding(s, 0);
         }
-        if (remaining || !pkt->size) {
-            av_log(s, AV_LOG_ERROR, "Actvila mode requires CRC-protected MPEG-2 "
-                   "AAC-LC ADTS with CBR buffer fullness. Encode with "
-                   "-c:a libfdk_aac -arib_adts 1 or copy compliant ADTS.\n");
-            return AVERROR_INVALIDDATA;
-        }
+        return 0;
     } else if (st->codecpar->codec_id == AV_CODEC_ID_AAC) {
         if (pkt->size < 2) {
             av_log(s, AV_LOG_ERROR, "AAC packet too short\n");
@@ -2517,35 +2685,41 @@ static int mpegts_write_packet_internal(AVFormatContext *s, AVPacket *pkt)
         }
         av_free(hdr);
     } else if (st->codecpar->codec_id == AV_CODEC_ID_PCM_BLURAY && ts->m2ts_mode) {
-        mpegts_write_pes(s, st, buf, size, pts, dts,
-                         pkt->flags & AV_PKT_FLAG_KEY, stream_id);
-        return 0;
+        return mpegts_write_pes(s, st, buf, size, pts, dts,
+                                pkt->flags & AV_PKT_FLAG_KEY, stream_id);
     }
 
     if (ts_st->payload_size && (ts_st->payload_size + size > ts->pes_payload_size ||
         (dts != AV_NOPTS_VALUE && ts_st->payload_dts != AV_NOPTS_VALUE &&
          dts - ts_st->payload_dts >= max_audio_delay) ||
         ts_st->opus_queued_samples + opus_samples >= 5760 /* 120ms */)) {
-        mpegts_write_pes(s, st, ts_st->payload, ts_st->payload_size,
-                         ts_st->payload_pts, ts_st->payload_dts,
-                         ts_st->payload_flags & AV_PKT_FLAG_KEY, stream_id);
+        int ret = mpegts_write_pes(s, st, ts_st->payload, ts_st->payload_size,
+                                   ts_st->payload_pts, ts_st->payload_dts,
+                                   ts_st->payload_flags & AV_PKT_FLAG_KEY, stream_id);
+        if (ret < 0) {
+            av_free(data);
+            return ret;
+        }
         ts_st->payload_size = 0;
         ts_st->opus_queued_samples = 0;
     }
 
     if (st->codecpar->codec_type != AVMEDIA_TYPE_AUDIO || size > ts->pes_payload_size) {
         int key = pkt->flags & AV_PKT_FLAG_KEY;
+        int ret;
 
         av_assert0(!ts_st->payload_size);
         /* With +noparse, the demuxer does not mark H.264 key packets. */
         if (ts->actvila_mode == ACTVILA_HD && st->index == 0 &&
             !ts->actvila_video_started)
             key = actvila_h264_starts_with_idr(buf, size);
+        if (ts->actvila_mode && st->index == 0)
+            ts->actvila_last_video_pts = FFMAX(ts->actvila_last_video_pts, pts);
         // for video and subtitle, write a single pes packet
-        mpegts_write_pes(s, st, buf, size, pts, dts, key, stream_id);
+        ret = mpegts_write_pes(s, st, buf, size, pts, dts, key, stream_id);
         ts_st->opus_queued_samples = 0;
         av_free(data);
-        return 0;
+        return ret;
     }
 
     if (!ts_st->payload_size) {
@@ -2563,19 +2737,33 @@ static int mpegts_write_packet_internal(AVFormatContext *s, AVPacket *pkt)
     return 0;
 }
 
-static void mpegts_write_flush(AVFormatContext *s)
+static int mpegts_write_flush(AVFormatContext *s)
 {
     MpegTSWrite *ts = s->priv_data;
     int i;
+
+    if (ts->actvila_mode && ts->actvila_audio.head && !ts->actvila_video_started) {
+        av_log(s, AV_LOG_ERROR, "Actvila output requires video before queued audio can be sent.\n");
+        return AVERROR_INVALIDDATA;
+    }
+    while (ts->actvila_audio.head) {
+        int ret = actvila_send_audio(s);
+        if (ret < 0)
+            return ret;
+        if (!ret)
+            actvila_write_padding(s, 0);
+    }
 
     /* flush current packets */
     for (i = 0; i < s->nb_streams; i++) {
         AVStream *st = s->streams[i];
         MpegTSWriteStream *ts_st = st->priv_data;
         if (ts_st->payload_size > 0) {
-            mpegts_write_pes(s, st, ts_st->payload, ts_st->payload_size,
-                             ts_st->payload_pts, ts_st->payload_dts,
-                             ts_st->payload_flags & AV_PKT_FLAG_KEY, -1);
+            int ret = mpegts_write_pes(s, st, ts_st->payload, ts_st->payload_size,
+                                       ts_st->payload_pts, ts_st->payload_dts,
+                                       ts_st->payload_flags & AV_PKT_FLAG_KEY, -1);
+            if (ret < 0)
+                return ret;
             ts_st->payload_size = 0;
             ts_st->opus_queued_samples = 0;
         }
@@ -2586,13 +2774,14 @@ static void mpegts_write_flush(AVFormatContext *s)
         while (packets++ < 32)
             mpegts_insert_null_packet(s);
     }
+    return 0;
 }
 
 static int mpegts_write_packet(AVFormatContext *s, AVPacket *pkt)
 {
     if (!pkt) {
-        mpegts_write_flush(s);
-        return 1;
+        int ret = mpegts_write_flush(s);
+        return ret < 0 ? ret : 1;
     } else {
         return mpegts_write_packet_internal(s, pkt);
     }
@@ -2600,9 +2789,23 @@ static int mpegts_write_packet(AVFormatContext *s, AVPacket *pkt)
 
 static int mpegts_write_end(AVFormatContext *s)
 {
-    if (s->pb)
-        mpegts_write_flush(s);
+    MpegTSWrite *ts = s->priv_data;
+    int ret;
 
+    if (!s->pb)
+        return 0;
+    ret = mpegts_write_flush(s);
+    if (ret < 0)
+        return ret;
+    if (ts->actvila_mode && ts->actvila_video_started) {
+        int64_t end = FFMAX(ts->actvila_last_audio_pts, ts->actvila_last_video_pts);
+        while (end != AV_NOPTS_VALUE &&
+               get_pcr(ts) / SYSTEM_CLOCK_FREQUENCY_DIVISOR < end)
+            actvila_write_padding(s, 0);
+        /* A table due at the endpoint takes priority over the final PCR. */
+        while (ts->actvila_last_pcr_packet + 1 != ts->total_size / TS_PACKET_SIZE)
+            actvila_write_padding(s, 1);
+    }
     return 0;
 }
 
@@ -2611,6 +2814,8 @@ static void mpegts_deinit(AVFormatContext *s)
     MpegTSWrite *ts = s->priv_data;
     MpegTSService *service;
     int i;
+
+    ff_packet_list_free(&ts->actvila_audio);
 
     for (i = 0; i < s->nb_streams; i++) {
         AVStream *st = s->streams[i];

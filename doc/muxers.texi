@@ -3317,6 +3317,9 @@ table versions and transmission intervals, and writes PCR on the video PID.
 Video and audio PES headers signal data alignment. Audio packets must contain
 complete CRC-protected MPEG-2 ADTS frames with CBR buffer fullness.
 Only the first video PES can signal random access in this mode.
+Each AAC frame is written in its own PES. Audio transmission observes the
+stereo AAC system buffer limits, and PCR continues to the final presentation
+timestamp.
 The default @code{0} leaves normal TS/TTS multiplexing enabled.
 
 @item muxrate @var{integer}
