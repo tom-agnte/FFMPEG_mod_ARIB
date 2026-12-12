@@ -3320,6 +3320,9 @@ Only the first video PES can signal random access in this mode.
 Each AAC frame is written in its own PES. Audio transmission observes the
 stereo AAC system buffer limits, and PCR continues to the final presentation
 timestamp.
+In SD mode each video PES reserves space in the signalled MPEG-2 VBV
+buffer until its DTS. Except for the initial video TS packet, SD video
+transmission is limited to 300 ms before DTS.
 The default @code{0} leaves normal TS/TTS multiplexing enabled.
 
 @item muxrate @var{integer}
