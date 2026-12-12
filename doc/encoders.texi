@@ -723,6 +723,11 @@ If not specified it is set to @samp{aac_low}.
 The following are private options of the libfdk_aac encoder.
 
 @table @option
+@item arib_adts
+Use in-band MPEG-2 AAC-LC ADTS with CRC protection and CBR buffer
+fullness. This mode requires CBR and is incompatible with LATM and global
+headers.
+
 @item afterburner
 Enable afterburner feature if set to 1, disabled if set to 0. This
 improves the quality but also the required processing power.
@@ -3245,6 +3250,12 @@ Variable bit rate.
 @item cbr (@emph{cbr})
 Constant bit rate (not allowed in MP4 container).
 @end table
+
+@item arib_avc
+Enable the ARIB AVC signaling used for Actvila HD experiments. Use fixed
+frame-rate signaling, NAL HRD, picture timing, access unit delimiters, and
+repeated SPS/PPS at closed GOP boundaries. Requires an in-band High profile
+stream at 30000/1001 fps and explicit VBV maximum rate and buffer size.
 
 @item qpfile @var{filename}
 Read per-frame macroblock QP offsets from @var{filename} and pass them to

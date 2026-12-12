@@ -1397,9 +1397,8 @@ static int mpegts_init(AVFormatContext *s)
         ts_st->payload_dts     = AV_NOPTS_VALUE;
         ts_st->cc              = 15;
         ts_st->discontinuity   = ts->flags & MPEGTS_FLAG_DISCONT;
-        if (st->codecpar->codec_id == AV_CODEC_ID_AAC &&
+        if (!ts->actvila_mode && st->codecpar->codec_id == AV_CODEC_ID_AAC &&
             st->codecpar->extradata_size > 0) {
-            AVDictionary *options = NULL;
             AVStream *ast;
             ts_st->amux = avformat_alloc_context();
             if (!ts_st->amux) {
@@ -1418,13 +1417,7 @@ static int mpegts_init(AVFormatContext *s)
             if (ret != 0)
                 return ret;
             ast->time_base = st->time_base;
-            if (ts->actvila_mode) {
-                ret = av_dict_set(&options, "write_mpeg2", "1", 0);
-                if (ret < 0)
-                    return ret;
-            }
-            ret = avformat_write_header(ts_st->amux, &options);
-            av_dict_free(&options);
+            ret = avformat_write_header(ts_st->amux, NULL);
             if (ret < 0)
                 return ret;
         }
@@ -1940,7 +1933,9 @@ static void mpegts_write_pes(AVFormatContext *s, AVStream *st,
                 *q++ = len;
                 val  = 0x80;
                 /* data alignment indicator is required for subtitle and data streams */
-                if (st->codecpar->codec_type == AVMEDIA_TYPE_SUBTITLE || st->codecpar->codec_type == AVMEDIA_TYPE_DATA)
+                if (ts->actvila_mode ||
+                    st->codecpar->codec_type == AVMEDIA_TYPE_SUBTITLE ||
+                    st->codecpar->codec_type == AVMEDIA_TYPE_DATA)
                     val |= 0x04;
                 *q++ = val;
                 *q++ = flags;
@@ -2236,6 +2231,29 @@ static int mpegts_write_packet_internal(AVFormatContext *s, AVPacket *pkt)
             av_assert0(new_pkt_size == bytestream2_tell_p(&pb));
             buf     = data;
             size    = new_pkt_size;
+        }
+    } else if (st->codecpar->codec_id == AV_CODEC_ID_AAC && ts->actvila_mode) {
+        const uint8_t *adts = pkt->data;
+        int remaining = pkt->size;
+
+        while (remaining >= 9) {
+            int frame_size = ((adts[3] & 3) << 11) | (adts[4] << 3) | (adts[5] >> 5);
+            int fullness = ((adts[5] & 0x1f) << 6) | (adts[6] >> 2);
+            int channels = ((adts[2] & 1) << 2) | (adts[3] >> 6);
+
+            /* MPEG-2 ADTS with CRC, AAC-LC at 48 kHz, one stereo raw block. */
+            if (AV_RB16(adts) != 0xfff8 || adts[2] >> 2 != 0x13 ||
+                channels != 2 || fullness == 0x7ff || (adts[6] & 3) ||
+                frame_size <= 9 || frame_size > remaining)
+                break;
+            remaining -= frame_size;
+            adts += frame_size;
+        }
+        if (remaining || !pkt->size) {
+            av_log(s, AV_LOG_ERROR, "Actvila mode requires CRC-protected MPEG-2 "
+                   "AAC-LC ADTS with CBR buffer fullness. Encode with "
+                   "-c:a libfdk_aac -arib_adts 1 or copy compliant ADTS.\n");
+            return AVERROR_INVALIDDATA;
         }
     } else if (st->codecpar->codec_id == AV_CODEC_ID_AAC) {
         if (pkt->size < 2) {

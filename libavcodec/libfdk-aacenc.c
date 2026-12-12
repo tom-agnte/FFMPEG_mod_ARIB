@@ -46,6 +46,7 @@ typedef struct AACContext {
     int eld_v2;
     int signaling;
     int latm;
+    int arib_adts;
     int header_period;
     int vbr;
     int drc_profile;
@@ -72,6 +73,7 @@ static const AVOption aac_enc_options[] = {
     { "explicit_sbr", "Explicit SBR, implicit PS signaling", 0, AV_OPT_TYPE_CONST, { .i64 = 1 }, 0, 0, AV_OPT_FLAG_AUDIO_PARAM | AV_OPT_FLAG_ENCODING_PARAM, .unit = "signaling" },
     { "explicit_hierarchical", "Explicit hierarchical signaling", 0, AV_OPT_TYPE_CONST, { .i64 = 2 }, 0, 0, AV_OPT_FLAG_AUDIO_PARAM | AV_OPT_FLAG_ENCODING_PARAM, .unit = "signaling" },
     { "latm", "Output LATM/LOAS encapsulated data", offsetof(AACContext, latm), AV_OPT_TYPE_INT, { .i64 = 0 }, 0, 1, AV_OPT_FLAG_AUDIO_PARAM | AV_OPT_FLAG_ENCODING_PARAM },
+    { "arib_adts", "Output CRC-protected MPEG-2 AAC-LC ADTS with CBR buffer fullness", offsetof(AACContext, arib_adts), AV_OPT_TYPE_BOOL, { .i64 = 0 }, 0, 1, AV_OPT_FLAG_AUDIO_PARAM | AV_OPT_FLAG_ENCODING_PARAM },
     { "header_period", "StreamMuxConfig and PCE repetition period (in frames)", offsetof(AACContext, header_period), AV_OPT_TYPE_INT, { .i64 = 0 }, 0, 0xffff, AV_OPT_FLAG_AUDIO_PARAM | AV_OPT_FLAG_ENCODING_PARAM },
     { "vbr", "VBR mode (1-5)", offsetof(AACContext, vbr), AV_OPT_TYPE_INT, { .i64 = 0 }, 0, 5, AV_OPT_FLAG_AUDIO_PARAM | AV_OPT_FLAG_ENCODING_PARAM },
     { "drc_profile", "The desired compression profile for AAC DRC", offsetof(AACContext, drc_profile), AV_OPT_TYPE_INT, { .i64 = 0 }, 0, 256, AV_OPT_FLAG_AUDIO_PARAM | AV_OPT_FLAG_ENCODING_PARAM },
@@ -182,6 +184,14 @@ static av_cold int aac_encode_init(AVCodecContext *avctx)
     int aot = AV_PROFILE_AAC_LOW + 1;
     int sce = 0, cpe = 0;
 
+    if (s->arib_adts &&
+        (s->latm || s->vbr || avctx->flags & (AV_CODEC_FLAG_GLOBAL_HEADER | AV_CODEC_FLAG_QSCALE) ||
+         (avctx->profile != AV_PROFILE_UNKNOWN && avctx->profile != AV_PROFILE_AAC_LOW &&
+          avctx->profile != AV_PROFILE_MPEG2_AAC_LOW))) {
+        av_log(avctx, AV_LOG_ERROR, "ARIB ADTS requires in-band CBR AAC-LC.\n");
+        return AVERROR(EINVAL);
+    }
+
     if ((err = aacEncOpen(&s->handle, 0, avctx->ch_layout.nb_channels)) != AACENC_OK) {
         av_log(avctx, AV_LOG_ERROR, "Unable to open the encoder: %s\n",
                aac_get_error(err));
@@ -190,6 +200,8 @@ static av_cold int aac_encode_init(AVCodecContext *avctx)
 
     if (avctx->profile != AV_PROFILE_UNKNOWN)
         aot = avctx->profile + 1;
+    if (s->arib_adts)
+        aot = AOT_MP2_AAC_LC;
 
     if ((err = aacEncoder_SetParam(s->handle, AACENC_AOT, aot)) != AACENC_OK) {
         av_log(avctx, AV_LOG_ERROR, "Unable to set the AOT %d: %s\n",
@@ -336,6 +348,12 @@ static av_cold int aac_encode_init(AVCodecContext *avctx)
                                    s->latm ? TT_MP4_LOAS : TT_MP4_ADTS)) != AACENC_OK) {
         av_log(avctx, AV_LOG_ERROR, "Unable to set the transmux format: %s\n",
                aac_get_error(err));
+        goto error;
+    }
+
+    if (s->arib_adts &&
+        (err = aacEncoder_SetParam(s->handle, AACENC_PROTECTION, 1)) != AACENC_OK) {
+        av_log(avctx, AV_LOG_ERROR, "Unable to enable ADTS CRC: %s\n", aac_get_error(err));
         goto error;
     }
 

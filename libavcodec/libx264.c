@@ -105,6 +105,7 @@ typedef struct X264Context {
     int slice_max_size;
     char *stats;
     int nal_hrd;
+    int arib_avc;
     int avcintra_class;
     int motion_est;
     int forced_idr;
@@ -1493,6 +1494,25 @@ static av_cold int X264_init(AVCodecContext *avctx)
         }
     }
 
+    if (x4->arib_avc) {
+        if (x4->params.rc.i_vbv_buffer_size <= 0 || x4->params.rc.i_vbv_max_bitrate <= 0 ||
+            avctx->flags & AV_CODEC_FLAG_GLOBAL_HEADER ||
+            !x4->profile || strcmp(x4->profile, "high") ||
+            av_cmp_q(avctx->framerate, (AVRational){ 30000, 1001 })) {
+            av_log(avctx, AV_LOG_ERROR,
+                   "ARIB AVC requires High profile at 30000/1001 fps, in-band headers, "
+                   "and VBV maxrate and bufsize.\n");
+            return AVERROR(EINVAL);
+        }
+        x4->params.b_vfr_input = 0;
+        x4->params.b_pic_struct = 1;
+        x4->params.b_aud = 1;
+        x4->params.b_annexb = 1;
+        x4->params.b_repeat_headers = 1;
+        x4->params.b_open_gop = 0;
+        x4->params.i_nal_hrd = X264_NAL_HRD_VBR;
+    }
+
     x4->params.analyse.b_mb_info = x4->mb_info;
 
     if (x4->qpfile_path && *x4->qpfile_path) {
@@ -1670,6 +1690,7 @@ static const AVOption options[] = {
     { "8x8dct",        "High profile 8x8 transform.",                     OFFSET(dct8x8),        AV_OPT_TYPE_BOOL,   { .i64 = -1 }, -1, 1, VE},
     { "fast-pskip",    NULL,                                              OFFSET(fast_pskip),    AV_OPT_TYPE_BOOL,   { .i64 = -1 }, -1, 1, VE},
     { "aud",           "Use access unit delimiters.",                     OFFSET(aud),           AV_OPT_TYPE_BOOL,   { .i64 = -1 }, -1, 1, VE},
+    { "arib_avc",      "Enable ARIB AVC VUI, NAL HRD, picture timing, and in-band GOP headers", OFFSET(arib_avc), AV_OPT_TYPE_BOOL, { .i64 = 0 }, 0, 1, VE },
     { "mbtree",        "Use macroblock tree ratecontrol.",                OFFSET(mbtree),        AV_OPT_TYPE_BOOL,   { .i64 = -1 }, -1, 1, VE},
     { "deblock",       "Loop filter parameters, in <alpha:beta> form.",   OFFSET(deblock),       AV_OPT_TYPE_STRING, { 0 },  0, 0, VE},
     { "cplxblur",      "Reduce fluctuations in QP (before curve compression)", OFFSET(cplxblur), AV_OPT_TYPE_FLOAT,  {.dbl = -1 }, -1, FLT_MAX, VE},

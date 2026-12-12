@@ -3314,6 +3314,8 @@ Set @code{sd} for MPEG-2 video or @code{hd} for H.264. Map video first,
 followed by 48 kHz stereo AAC-LC. This option enables TTS and sets the
 underlying TS mux rate to 4705920 bit/s. It assigns the program number, PIDs,
 table versions and transmission intervals, and writes PCR on the video PID.
+Video and audio PES headers signal data alignment. Audio packets must contain
+complete CRC-protected MPEG-2 ADTS frames with CBR buffer fullness.
 The default @code{0} leaves normal TS/TTS multiplexing enabled.
 
 @item muxrate @var{integer}
