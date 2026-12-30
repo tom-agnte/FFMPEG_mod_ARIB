@@ -60,8 +60,11 @@ SD MPEG-2の映像PESは、DTSの最大300 ms前から送出します。最初�
 PCRからTSバイトの到着時刻を復元した映像T-STD検証では、SDの多重化
 バッファは20 / 10,000 B、ESバッファは161,306 / 229,376 Bでした。
 最後のTSパケット到着から映像DTSまでの最小余裕は214.231 msでした。
-HDも多重化バッファは20 / 3,266,000 B、ESバッファは379,167 / 500,000 Bで、
-最小余裕は238.003 msでした。両方とも映像バッファの超過・不足はありませんでした。
+両バッファとも超過・不足はありませんでした。
+
+H.264は、多重化バッファとESバッファの合計滞留量のピークがSDで377,142 B、
+HDで349,692 Bでした。最後のTSパケット到着から映像DTSまでの最小余裕は
+SDで544.4 ms、HDで448.5 msでした。
 
 ## エンコード時のフラグ
 
@@ -71,7 +74,9 @@ libx264とlibfdk-aacを同時に有効にしたビルドは再配布できませ
 
 - `-arib_avc 1` は固定フレームレート、NAL HRD、picture timing SEIとAUDを
   有効にします。High Profile、30000/1001 fps、`-maxrate` と `-bufsize` を指定します。
-  参照はARIB STD-B32第1部 付属2 §3.7.1およびVUIの運用表です。
+  PPSを全ピクチャに付け、ユーザーデータSEIを除き、Bピクチャを参照に使いません。
+  そのためクローズドキャプションなどのユーザーデータは出力されません。
+  参照はARIB STD-B32第1部 付属2 §3.6.3、§3.7およびVUIの運用表です。
 - `-arib_adts 1` はlibfdk-aacでCRC付きMPEG-2 AAC-LC ADTSを生成します。
   アクトビラ出力モードは、CRCなしや `adts_buffer_fullness=0x7FF` の
   ADTSフレームを拒否します。参照はARIB STD-B32第2部 §5.2.2です。
@@ -116,8 +121,9 @@ H.264とAACに再エンコードします。
 ```sh
 ffmpeg -i Sample_data/big_buck_bunny_1080p_h264_HD_Actvila_3000kbps.ts -map 0:v:0 -map 0:a:0 \
   -c:v libx264 -profile:v high -level:v 4.0 -arib_avc 1 \
-  -r 30000/1001 -pix_fmt yuv420p -x264-params tff=1:weightp=0 \
-  -b:v 3M -maxrate 4M -bufsize 4M -g 15 \
+  -r 30000/1001 -pix_fmt yuv420p -bf 2 -b_strategy 0 -sc_threshold 0 \
+  -x264-params tff=1:weightp=0:weightb=0:ref=3 \
+  -b:v 3M -maxrate 3M -bufsize 3M -g 15 \
   -c:a libfdk_aac -arib_adts 1 -ar 48000 -ac 2 -b:a 192k \
   -mpegts_actvila hd -f mpegts actvila-video-full-hd.tts
 ```

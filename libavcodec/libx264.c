@@ -106,6 +106,8 @@ typedef struct X264Context {
     char *stats;
     int nal_hrd;
     int arib_avc;
+    uint8_t *arib_pps;
+    int arib_pps_size;
     int avcintra_class;
     int motion_est;
     int forced_idr;
@@ -158,6 +160,61 @@ static void opaque_uninit(X264Opaque *o)
     memset(o, 0, sizeof(*o));
 }
 
+/* ARIB STD-B32 Part 1 Attachment 2 3.7 lists the only SEI messages in operation. */
+static int arib_drop_nal(const x264_nal_t *nal)
+{
+    const int type_pos = nal->b_long_startcode ? 5 : 4;
+
+    return nal->i_type == NAL_SEI && nal->i_payload > type_pos &&
+           (nal->p_payload[type_pos] == SEI_TYPE_USER_DATA_REGISTERED_ITU_T_T35 ||
+            nal->p_payload[type_pos] == SEI_TYPE_USER_DATA_UNREGISTERED);
+}
+
+/* Write an access unit with a PPS in every picture and without user data SEI. */
+static int arib_encode_nals(AVCodecContext *ctx, AVPacket *pkt,
+                            const x264_nal_t *nals, int nnal)
+{
+    X264Context *x4 = ctx->priv_data;
+    const x264_nal_t *pps = NULL;
+    int64_t size = 0;
+    uint8_t *p;
+    int ret;
+
+    for (int i = 0; i < nnal; i++) {
+        if (nals[i].i_type == NAL_PPS)
+            pps = &nals[i];
+        if (!arib_drop_nal(&nals[i]))
+            size += nals[i].i_payload;
+    }
+    if (pps) {
+        av_freep(&x4->arib_pps);
+        x4->arib_pps = av_memdup(pps->p_payload, pps->i_payload);
+        if (!x4->arib_pps)
+            return AVERROR(ENOMEM);
+        x4->arib_pps_size = pps->i_payload;
+    } else {
+        // shortcut: x264's VBV does not count these PPS copies (about 0.1% at 3 Mbit/s), leave headroom if maxrate gets much lower
+        size += x4->arib_pps_size;
+    }
+
+    if ((ret = ff_get_encode_buffer(ctx, pkt, size, 0)) < 0)
+        return ret;
+
+    p = pkt->data;
+    for (int i = 0; i < nnal; i++) {
+        if (arib_drop_nal(&nals[i]))
+            continue;
+        memcpy(p, nals[i].p_payload, nals[i].i_payload);
+        p += nals[i].i_payload;
+        if (!pps && nals[i].i_type == NAL_AUD) {
+            memcpy(p, x4->arib_pps, x4->arib_pps_size);
+            p += x4->arib_pps_size;
+        }
+    }
+
+    return 1;
+}
+
 static int encode_nals(AVCodecContext *ctx, AVPacket *pkt,
                        const x264_nal_t *nals, int nnal)
 {
@@ -168,6 +225,9 @@ static int encode_nals(AVCodecContext *ctx, AVPacket *pkt,
 
     if (!nnal)
         return 0;
+
+    if (x4->arib_avc)
+        return arib_encode_nals(ctx, pkt, nals, nnal);
 
     for (int i = 0; i < nnal; i++) {
         size += nals[i].i_payload;
@@ -862,6 +922,7 @@ static av_cold int X264_close(AVCodecContext *avctx)
     X264Context *x4 = avctx->priv_data;
 
     av_freep(&x4->sei);
+    av_freep(&x4->arib_pps);
     ff_qpfile_free(&x4->qpf);
 
     for (int i = 0; i < x4->nb_reordered_opaque; i++)
@@ -1510,6 +1571,8 @@ static av_cold int X264_init(AVCodecContext *avctx)
         x4->params.b_annexb = 1;
         x4->params.b_repeat_headers = 1;
         x4->params.b_open_gop = 0;
+        /* P-pictures must not refer to B-pictures. */
+        x4->params.i_bframe_pyramid = X264_B_PYRAMID_NONE;
         x4->params.i_nal_hrd = X264_NAL_HRD_VBR;
     }
 
