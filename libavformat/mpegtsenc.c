@@ -134,7 +134,7 @@ typedef struct MpegTSWrite {
     struct {
         int64_t pts;
         int bytes;
-    } actvila_audio_buffer[6];
+    } actvila_audio_buffer[32];
     unsigned actvila_audio_read;
     unsigned actvila_audio_count;
     int m2ts_video_pid;
@@ -185,7 +185,9 @@ enum {
 #define ACTVILA_AAC_DURATION 1920
 /* 30000/1001 fps video frame, in 90 kHz ticks. */
 #define ACTVILA_FRAME_DURATION 3003
-#define ACTVILA_AUDIO_LEAD 7200
+/* The references send audio at most 500 ms early. At normal frame sizes the
+ * AAC system buffer (STD-B32 Part 2 Appendix 2) limits the lead first. */
+#define ACTVILA_AUDIO_LEAD 45000
 #define ACTVILA_AUDIO_BUFFER 3584
 /* Transport buffer accounting, in bit-ticks of the 27 MHz clock. */
 #define ACTVILA_AUDIO_TB_RATE 2000000

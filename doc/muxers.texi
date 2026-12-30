@@ -3317,8 +3317,8 @@ table versions and transmission intervals, and writes PCR on the video PID.
 Video and audio PES headers signal data alignment. Audio packets must contain
 complete CRC-protected MPEG-2 ADTS frames with CBR buffer fullness.
 Only the first video PES can signal random access in this mode.
-Each AAC frame is written in its own PES. Audio transmission observes the
-stereo AAC system buffer limits, and PCR continues to the final presentation
+Each AAC frame is written in its own PES. Audio is sent up to 500 ms before
+its PTS, as far as the stereo AAC system buffer limits allow, and PCR continues to the final presentation
 timestamp.
 Each MPEG-2 video PES reserves space in the signalled VBV buffer until
 its DTS. Except for the initial video TS packet, MPEG-2 video
