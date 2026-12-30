@@ -69,7 +69,7 @@ SDで544.4 ms、HDで448.5 msでした。
 ## エンコード時のフラグ
 
 以下の手順には、`--enable-gpl --enable-nonfree --enable-libx264 --enable-libfdk-aac`
-で構成したFFmpegが必要です。SDだけを作る場合はlibx264を省略できます。
+で構成したFFmpegが必要です。SDのMPEG-2だけを作る場合はlibx264を省略できます。
 libx264とlibfdk-aacを同時に有効にしたビルドは再配布できません。
 
 - `-arib_avc 1` は固定フレームレート、NAL HRD、picture timing SEIとAUDを
