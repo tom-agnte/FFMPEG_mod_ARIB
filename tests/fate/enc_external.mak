@@ -56,8 +56,15 @@ LIBX264_FIELD_TRACE = awk "\$$5 == \"pic_struct\" || \$$5 == \"delta_pic_order_c
 $(FATE_LIBX264-yes): CMD = ffmpeg -loglevel info -f lavfi \
     -i "$(LIBX264_FIELD_INPUT)" $(LIBX264_FIELD_ENC) -f null - && $(LIBX264_FIELD_TRACE)
 
-FATE_FFMPEG += $(FATE_LIBX264-yes)
-fate-enc-external: $(FATE_LIBX264-yes)
+# Every picture needs its own PPS, and user data SEI is not allowed.
+FATE_LIBX264_ARIB-$(call ALLYES, $(LIBX264_FIELD_DEPS) NULL_MUXER) += fate-libx264-arib-avc
+fate-libx264-arib-avc: CMD = ffmpeg -loglevel info -f lavfi -i "testsrc2=size=720x480:rate=30000/1001:duration=0.2" \
+    -c:v libx264 -threads:v 1 -profile:v high -arib_avc 1 -bf 3 -b:v 3M -maxrate 3M -bufsize 3M -g 4 \
+    -bsf:v trace_headers -f null - && \
+    awk "\$$5 ~ /^(nal_ref_idc|nal_unit_type|last_payload_type_byte)$$/ { print \$$5 \"=\" \$$NF }" "$$errfile"
+
+FATE_FFMPEG += $(FATE_LIBX264-yes) $(FATE_LIBX264_ARIB-yes)
+fate-enc-external: $(FATE_LIBX264-yes) $(FATE_LIBX264_ARIB-yes)
 
 FATE_LIBX264_MKV-$(call ALLYES, $(LIBX264_FIELD_DEPS) FFPROBE \
                               MATROSKA_MUXER MATROSKA_DEMUXER FILE_PROTOCOL) += fate-libx264-native-field-order \

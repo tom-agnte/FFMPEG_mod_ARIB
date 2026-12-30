@@ -80,7 +80,15 @@ fate-mpegts-dvbsub-multi-service: CMD = \
   ffmpeg -i pipe: -map 0:s -c copy -disposition:s:0 hearing_impaired -bitexact -f mpegts - | \
   probe -count_packets -show_entries stream_disposition=hearing_impaired -of default=nw=1:nk=1 pipe:
 
+# Remux the reference encoder outputs, which are part of the source tree.
+FATE_MPEGTS_ACTVILA-$(call ALLYES, MPEGTS_DEMUXER MPEGTS_MUXER FILE_PROTOCOL) += fate-mpegts-actvila-sd-h264 fate-mpegts-actvila-hd
+fate-mpegts-actvila-sd-h264: CMD = md5 -fflags +noparse+nofillin -i $(SRC_PATH)/Sample_data/big_buck_bunny_1080p_h264_SD_Actvilla_1500kbps_old.ts \
+  -map 0:v:0 -map 0:a:0 -c copy -copyinkf -mpegts_actvila sd -f mpegts
+fate-mpegts-actvila-hd: CMD = md5 -fflags +noparse+nofillin -i $(SRC_PATH)/Sample_data/big_buck_bunny_1080p_h264_HD_Actvila_3000kbps.ts \
+  -map 0:v:0 -map 0:a:0 -c copy -copyinkf -mpegts_actvila hd -f mpegts
+FATE_FFMPEG += $(FATE_MPEGTS_ACTVILA-yes)
+
 FATE_SAMPLES_FFPROBE += $(FATE_MPEGTS_PROBE-yes)
 FATE_SAMPLES_FFMPEG_FFPROBE += $(FATE_MPEGTS_FFMPEG_FFPROBE-yes)
 
-fate-mpegts: $(FATE_MPEGTS_PROBE-yes) $(FATE_MPEGTS_FFMPEG_FFPROBE-yes)
+fate-mpegts: $(FATE_MPEGTS_ACTVILA-yes) $(FATE_MPEGTS_PROBE-yes) $(FATE_MPEGTS_FFMPEG_FFPROBE-yes)

@@ -3252,9 +3252,11 @@ Constant bit rate (not allowed in MP4 container).
 @end table
 
 @item arib_avc
-Enable the ARIB AVC signaling used for Actvila HD experiments. Use fixed
+Enable the ARIB AVC signaling used for Actvila experiments. Use fixed
 frame-rate signaling, NAL HRD, picture timing, access unit delimiters, and
-repeated SPS/PPS at closed GOP boundaries. Requires an in-band High profile
+an SPS at closed GOP boundaries and a PPS in every picture. User data SEI,
+including closed captions, is dropped and B-frames are not used as references.
+Requires an in-band High profile
 stream at 30000/1001 fps and explicit VBV maximum rate and buffer size.
 
 @item qpfile @var{filename}
