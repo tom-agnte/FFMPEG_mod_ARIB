@@ -121,9 +121,10 @@ typedef struct MpegTSWrite {
     int actvila_video_started;
     int64_t actvila_last_pcr_packet;
     int64_t actvila_sd_field_pcr;
-    AVFifo *actvila_sd_pictures;
-    int actvila_sd_vbv_size;
-    int actvila_sd_bytes;
+    int64_t actvila_last_video_dts;
+    AVFifo *actvila_mpeg2_pictures;
+    int actvila_mpeg2_vbv_size;
+    int actvila_mpeg2_bytes;
     PacketList actvila_audio;
     int64_t actvila_last_audio_pts;
     int64_t actvila_last_video_pts;
@@ -178,10 +179,12 @@ enum {
 #define ACTVILA_PAT_PACKETS 248
 #define ACTVILA_PMT_PACKETS 216
 #define ACTVILA_PCR_MAX_PACKETS 248
-/* Allow at most 300 ms of SD video prebuffer, in 90 kHz ticks. */
-#define ACTVILA_SD_VIDEO_LEAD 27000
+/* Allow at most 300 ms of MPEG-2 video prebuffer, in 90 kHz ticks. */
+#define ACTVILA_MPEG2_LEAD 27000
 /* 48 kHz AAC-LC, 1024 samples per access unit, in 90 kHz ticks. */
 #define ACTVILA_AAC_DURATION 1920
+/* 30000/1001 fps video frame, in 90 kHz ticks. */
+#define ACTVILA_FRAME_DURATION 3003
 #define ACTVILA_AUDIO_LEAD 7200
 #define ACTVILA_AUDIO_BUFFER 3584
 /* Transport buffer accounting, in bit-ticks of the 27 MHz clock. */
@@ -1249,17 +1252,19 @@ static int mpegts_init(AVFormatContext *s)
     }
 
     if (ts->actvila_mode) {
-        enum AVCodecID video_codec = ts->actvila_mode == ACTVILA_SD ?
-                                     AV_CODEC_ID_MPEG2VIDEO : AV_CODEC_ID_H264;
+        enum AVCodecID video_codec = s->nb_streams ? s->streams[0]->codecpar->codec_id :
+                                                     AV_CODEC_ID_NONE;
         const AVCodecParameters *audio = s->nb_streams == 2 ? s->streams[1]->codecpar : NULL;
 
-        if (s->nb_programs || !audio || s->streams[0]->codecpar->codec_id != video_codec ||
+        if (s->nb_programs || !audio ||
+            (video_codec != AV_CODEC_ID_H264 &&
+             (ts->actvila_mode != ACTVILA_SD || video_codec != AV_CODEC_ID_MPEG2VIDEO)) ||
             audio->codec_id != AV_CODEC_ID_AAC || audio->sample_rate != 48000 ||
             audio->ch_layout.nb_channels != 2 ||
             (audio->profile != AV_PROFILE_UNKNOWN && audio->profile != AV_PROFILE_AAC_LOW &&
              audio->profile != AV_PROFILE_MPEG2_AAC_LOW)) {
             av_log(s, AV_LOG_ERROR,
-                   "Actvila mode requires video (MPEG-2 for SD or H.264 for HD) "
+                   "Actvila mode requires video (H.264, or MPEG-2 for SD) "
                    "followed by 48 kHz stereo AAC-LC in one automatic program.\n");
             return AVERROR(EINVAL);
         }
@@ -1278,12 +1283,13 @@ static int mpegts_init(AVFormatContext *s)
         ts->tables_version = 0;
         ts->actvila_last_pcr_packet = -ACTVILA_PCR_MAX_PACKETS;
         ts->actvila_sd_field_pcr = AV_NOPTS_VALUE;
+        ts->actvila_last_video_dts = AV_NOPTS_VALUE;
         ts->actvila_last_audio_pts = AV_NOPTS_VALUE;
         ts->actvila_last_video_pts = AV_NOPTS_VALUE;
-        if (ts->actvila_mode == ACTVILA_SD) {
-            ts->actvila_sd_pictures = av_fifo_alloc2(16, sizeof(ActvilaVideoPicture),
+        if (video_codec == AV_CODEC_ID_MPEG2VIDEO) {
+            ts->actvila_mpeg2_pictures = av_fifo_alloc2(16, sizeof(ActvilaVideoPicture),
                                                        AV_FIFO_FLAG_AUTO_GROW);
-            if (!ts->actvila_sd_pictures)
+            if (!ts->actvila_mpeg2_pictures)
                 return AVERROR(ENOMEM);
         }
     }
@@ -1798,21 +1804,21 @@ static int actvila_send_audio(AVFormatContext *s)
     return ret < 0 ? ret : 1;
 }
 
-static int actvila_sd_video_has_room(MpegTSWrite *ts, int64_t clock, int size)
+static int actvila_mpeg2_has_room(MpegTSWrite *ts, int64_t clock, int size)
 {
     ActvilaVideoPicture picture;
 
-    while (av_fifo_can_read(ts->actvila_sd_pictures)) {
-        av_fifo_peek(ts->actvila_sd_pictures, &picture, 1, 0);
+    while (av_fifo_can_read(ts->actvila_mpeg2_pictures)) {
+        av_fifo_peek(ts->actvila_mpeg2_pictures, &picture, 1, 0);
         if (picture.dts > clock)
             break;
-        av_fifo_drain2(ts->actvila_sd_pictures, 1);
-        ts->actvila_sd_bytes -= picture.size;
+        av_fifo_drain2(ts->actvila_mpeg2_pictures, 1);
+        ts->actvila_mpeg2_bytes -= picture.size;
     }
     /* Charge the full picture at its first packet, including bytes that are
      * still in flight. Keep the total below the elementary VBV capacity so
      * the upstream multiplexing buffer does not have to hold early pictures. */
-    return size <= ts->actvila_sd_vbv_size - ts->actvila_sd_bytes;
+    return size <= ts->actvila_mpeg2_vbv_size - ts->actvila_mpeg2_bytes;
 }
 
 static int mpegts_write_pes(AVFormatContext *s, AVStream *st,
@@ -1827,7 +1833,7 @@ static int mpegts_write_pes(AVFormatContext *s, AVStream *st,
     int afc_len, stuffing_len;
     int is_dvb_subtitle = (st->codecpar->codec_id == AV_CODEC_ID_DVB_SUBTITLE);
     int is_dvb_teletext = (st->codecpar->codec_id == AV_CODEC_ID_DVB_TELETEXT);
-    int actvila_sd_video = ts->actvila_mode == ACTVILA_SD && st->index == 0;
+    int actvila_mpeg2 = ts->actvila_mode && st->codecpar->codec_id == AV_CODEC_ID_MPEG2VIDEO;
     int64_t delay = av_rescale(s->max_delay, 90000, AV_TIME_BASE);
     int force_pat = st->codecpar->codec_type == AVMEDIA_TYPE_VIDEO && key && !ts_st->prev_payload_key;
     int force_sdt = 0;
@@ -1858,7 +1864,7 @@ static int mpegts_write_pes(AVFormatContext *s, AVStream *st,
         if (ts->actvila_mode) {
             int64_t packet = ts->total_size / TS_PACKET_SIZE;
             int64_t clock = pcr / SYSTEM_CLOCK_FREQUENCY_DIVISOR;
-            int64_t video_lead = actvila_sd_video ? FFMIN(delay, ACTVILA_SD_VIDEO_LEAD) : delay;
+            int64_t video_lead = actvila_mpeg2 ? FFMIN(delay, ACTVILA_MPEG2_LEAD) : delay;
             int64_t audio_tb = st->index == 1 ? ACTVILA_AUDIO_TB_PACKET +
                                FFMAX(0, ts->actvila_audio_tb -
                                      FFMIN(pcr - ts->actvila_audio_tb_pcr, PCR_TIME_BASE) *
@@ -1883,13 +1889,13 @@ static int mpegts_write_pes(AVFormatContext *s, AVStream *st,
             if (actvila_write_tables(s, packet))
                 continue;
 
-            if (actvila_sd_video) {
+            if (actvila_mpeg2) {
                 if (dts - clock < 90) {
-                    av_log(s, AV_LOG_ERROR, "Actvila SD video cannot be delivered before its DTS.\n");
+                    av_log(s, AV_LOG_ERROR, "Actvila MPEG-2 video cannot be delivered before its DTS.\n");
                     return AVERROR_INVALIDDATA;
                 }
                 if (is_start && !waiting)
-                    waiting = !actvila_sd_video_has_room(ts, clock, payload_size);
+                    waiting = !actvila_mpeg2_has_room(ts, clock, payload_size);
             }
             video_pes_start = !waiting && st->index == 0 && is_start;
             field_pcr_due = !video_pes_start &&
@@ -1903,8 +1909,12 @@ static int mpegts_write_pes(AVFormatContext *s, AVStream *st,
             if (write_pcr || deadline || field_pcr_due) {
                 ts->actvila_last_pcr_packet = packet;
                 if (video_pes_start && write_pcr && ts->actvila_mode == ACTVILA_SD) {
-                    // Frame-coded MPEG-2 carries both 59.94 Hz fields in one PES.
-                    ts->actvila_sd_field_pcr = pcr + 450450;
+                    /* Frame-coded video carries both 59.94 Hz fields in one PES.
+                     * Field-coded video already stamps each field's PES. */
+                    int field_pes = ts->actvila_last_video_dts != AV_NOPTS_VALUE &&
+                                    dts - ts->actvila_last_video_dts < ACTVILA_FRAME_DURATION * 3 / 4;
+                    ts->actvila_sd_field_pcr = field_pes ? AV_NOPTS_VALUE : pcr + 450450;
+                    ts->actvila_last_video_dts = dts;
                 } else if (field_pcr_due) {
                     ts->actvila_sd_field_pcr = AV_NOPTS_VALUE;
                 }
@@ -1921,12 +1931,12 @@ static int mpegts_write_pes(AVFormatContext *s, AVStream *st,
                 mpegts_insert_null_packet(s);
                 continue;
             }
-            if (actvila_sd_video && is_start) {
+            if (actvila_mpeg2 && is_start) {
                 const ActvilaVideoPicture picture = { .dts = dts, .size = payload_size };
-                int ret = av_fifo_write(ts->actvila_sd_pictures, &picture, 1);
+                int ret = av_fifo_write(ts->actvila_mpeg2_pictures, &picture, 1);
                 if (ret < 0)
                     return ret;
-                ts->actvila_sd_bytes += payload_size;
+                ts->actvila_mpeg2_bytes += payload_size;
             }
             if (st->index == 1) {
                 int64_t remaining = pts * SYSTEM_CLOCK_FREQUENCY_DIVISOR - pcr;
@@ -2336,7 +2346,7 @@ static int actvila_h264_starts_with_idr(const uint8_t *buf, int size)
     return 0;
 }
 
-static int actvila_sd_video_configure(AVFormatContext *s, const uint8_t *buf, int size)
+static int actvila_mpeg2_configure(AVFormatContext *s, const uint8_t *buf, int size)
 {
     MpegTSWrite *ts = s->priv_data;
     const uint8_t *end = buf + size;
@@ -2359,11 +2369,11 @@ static int actvila_sd_video_configure(AVFormatContext *s, const uint8_t *buf, in
     if (vbv) {
         /* The sequence header expresses VBV size in 16,384-bit units. */
         vbv *= 2048;
-        ts->actvila_sd_vbv_size = ts->actvila_sd_vbv_size ?
-                                  FFMIN(ts->actvila_sd_vbv_size, vbv) : vbv;
+        ts->actvila_mpeg2_vbv_size = ts->actvila_mpeg2_vbv_size ?
+                                     FFMIN(ts->actvila_mpeg2_vbv_size, vbv) : vbv;
     }
-    if (!ts->actvila_sd_vbv_size || size > ts->actvila_sd_vbv_size) {
-        av_log(s, AV_LOG_ERROR, "Actvila SD requires a sequence header with a VBV "
+    if (!ts->actvila_mpeg2_vbv_size || size > ts->actvila_mpeg2_vbv_size) {
+        av_log(s, AV_LOG_ERROR, "Actvila MPEG-2 requires a sequence header with a VBV "
                "buffer large enough for each video PES.\n");
         return AVERROR_INVALIDDATA;
     }
@@ -2799,16 +2809,16 @@ static int mpegts_write_packet_internal(AVFormatContext *s, AVPacket *pkt)
 
         av_assert0(!ts_st->payload_size);
         /* With +noparse, the demuxer does not mark H.264 key packets. */
-        if (ts->actvila_mode == ACTVILA_HD && st->index == 0 &&
+        if (ts->actvila_mode && st->codecpar->codec_id == AV_CODEC_ID_H264 &&
             !ts->actvila_video_started)
             key = actvila_h264_starts_with_idr(buf, size);
-        if (ts->actvila_mode == ACTVILA_SD && st->index == 0) {
+        if (ts->actvila_mode && st->codecpar->codec_id == AV_CODEC_ID_MPEG2VIDEO) {
             if (dts == AV_NOPTS_VALUE) {
-                av_log(s, AV_LOG_ERROR, "Actvila SD video requires DTS.\n");
+                av_log(s, AV_LOG_ERROR, "Actvila MPEG-2 video requires DTS.\n");
                 av_free(data);
                 return AVERROR_INVALIDDATA;
             }
-            ret = actvila_sd_video_configure(s, buf, size);
+            ret = actvila_mpeg2_configure(s, buf, size);
             if (ret < 0) {
                 av_free(data);
                 return ret;
@@ -2917,7 +2927,7 @@ static void mpegts_deinit(AVFormatContext *s)
     int i;
 
     ff_packet_list_free(&ts->actvila_audio);
-    av_fifo_freep2(&ts->actvila_sd_pictures);
+    av_fifo_freep2(&ts->actvila_mpeg2_pictures);
 
     for (i = 0; i < s->nb_streams; i++) {
         AVStream *st = s->streams[i];
@@ -3002,7 +3012,7 @@ static const AVOption options[] = {
     { "mpegts_tts_mode", "Enable ARIB timestamped TS output.", OFFSET(tts_mode), AV_OPT_TYPE_BOOL, { .i64 = -1 }, -1, 1, ENC },
     { "mpegts_actvila", "Use the Actvila reference encoder's TTS multiplexing layout.",
       OFFSET(actvila_mode), AV_OPT_TYPE_INT, { .i64 = 0 }, 0, ACTVILA_HD, ENC, .unit = "actvila" },
-    { "sd", "Actvila Video (MPEG-2 SD)", 0, AV_OPT_TYPE_CONST, { .i64 = ACTVILA_SD }, 0, 0, ENC, .unit = "actvila" },
+    { "sd", "Actvila Video (H.264 or MPEG-2 SD)", 0, AV_OPT_TYPE_CONST, { .i64 = ACTVILA_SD }, 0, 0, ENC, .unit = "actvila" },
     { "hd", "Actvila Video Full (H.264 HD)", 0, AV_OPT_TYPE_CONST, { .i64 = ACTVILA_HD }, 0, 0, ENC, .unit = "actvila" },
     { "muxrate", NULL, OFFSET(mux_rate), AV_OPT_TYPE_INT, { .i64 = 1 }, 0, INT_MAX, ENC },
     { "pes_payload_size", "Minimum PES packet payload in bytes",
